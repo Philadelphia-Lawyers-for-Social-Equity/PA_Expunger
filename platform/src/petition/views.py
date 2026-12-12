@@ -8,7 +8,7 @@ from typing import List, Tuple
 
 import jinja2
 from django.http import HttpResponse
-from docxtpl import DocxTemplate, RichText
+from docform import DocxTemplate, RichText
 from rest_framework import status
 from rest_framework.request import Request
 from rest_framework.response import Response

@@ -4,7 +4,7 @@ import pytest
 from django.test import TestCase
 from petition import models
 from petition import views
-from docxtpl import RichText
+from docform import RichText
 from docket_parser import test_data_path
 
 # Current doc template will not support new line characters.
