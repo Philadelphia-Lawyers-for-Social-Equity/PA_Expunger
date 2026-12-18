@@ -1,8 +1,10 @@
 import logging
 import re
 from contextlib import ExitStack
+from unittest import mock
 
 import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
 from expunger.tests.test_rest import Authenticated
@@ -10,6 +12,9 @@ from petition import factories
 from expunger.factories import OrganizationFactory, AttorneyFactory
 
 from docket_parser import test_data_path
+
+# Stands in for client PII in tests that assert it never reaches a response or log.
+SECRET = "CLIENT-SECRET-4f9a1c"
 
 
 class TestPetitionAPI(Authenticated, TestCase):
@@ -101,6 +106,74 @@ class TestPetitionAPI(Authenticated, TestCase):
         res = self.authenticated_client.post(url, data, content_type="application/json")
         self.assertEqual(res.status_code, 200)
 
+    def test_missing_field_returns_detail_only_400(self):
+        """A typed error raised in the view reaches the client as `{"detail": ...}`.
+
+        Request-level counterpart of `test_errors.py`'s
+        `test_recognized_exception_is_returned_not_swallowed`.
+        PR #84 manual test: "Missing required generation field" (`fines`).
+        Every required top-level key goes through the same `except KeyError`.
+        """
+        for key in ("petitioner", "petition", "fines", "organization", "attorney"):
+            with self.subTest(missing=key):
+                data = self.petition_fields()
+                del data[key]
+
+                res = self.authenticated_client.post(
+                    reverse("petition:generate"), data, content_type="application/json"
+                )
+
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(set(res.json()), {"detail"})
+                # "key." with the period: "petition" alone is a substring of "petitioner".
+                self.assertIn(f"{key}.", res.json()["detail"])
+
+    def test_missing_nested_field_returns_detail_only_400(self):
+        """A key missing inside a nested object is reported the same way.
+
+        This is what a fresh dev environment hit before `seed_dev_data`: no
+        profile, so `organization.address` was `{}` and `Organization.from_dict`
+        raised `KeyError("pk")`.
+        """
+        data = self.petition_fields()
+        del data["organization"]["address"]["pk"]
+
+        res = self.authenticated_client.post(
+            reverse("petition:generate"), data, content_type="application/json"
+        )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(set(res.json()), {"detail"})
+        self.assertIn("pk", res.json()["detail"])
+
+    def test_unhandled_exception_returns_generic_json_500(self):
+        """An exception DRF doesn't recognize becomes a generic JSON 500, and is logged.
+
+        Request-level counterpart of `test_errors.py`'s
+        `test_unhandled_exception_returns_json_500` (the handler's `None`
+        branch) and `test_unhandled_exception_logs_the_traceback`.
+        PR #84 manual test: "Unexpected generation failure".
+
+        A null `organization.address` makes `Organization.from_dict` evaluate
+        `None["pk"]`, a TypeError rather than a KeyError, so no view `except`
+        catches it.
+        """
+        data = self.petition_fields()
+        data["organization"]["address"] = None
+
+        with self.assertLogs("django", level="ERROR") as logs:
+            res = self.authenticated_client.post(
+                reverse("petition:generate"), data, content_type="application/json"
+            )
+
+        self.assertEqual(res.status_code, 500)
+        self.assertEqual(
+            res.json(), {"detail": "Something went wrong on our end. Please try again."}
+        )
+        self.assertTrue(
+            any(r.exc_info and r.exc_info[0] is TypeError for r in logs.records)
+        )
+
 
 class TestGeneratorReportAPI(Authenticated, TestCase):
     """Check that the generator report REST API works"""
@@ -134,6 +207,16 @@ class TestGeneratorReportAPI(Authenticated, TestCase):
         url = reverse("petition:generator-report")
         res = self.authenticated_client.post(url, data, content_type="application/json")
         self.assertEqual(res.status_code, 200)
+
+    def test_missing_name_returns_400(self):
+        """The other view that raises `MissingField` also returns a detail-only 400."""
+        res = self.authenticated_client.post(
+            reverse("petition:generator-report"), {}, content_type="application/json"
+        )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(set(res.json()), {"detail"})
+        self.assertIn("name", res.json()["detail"])
 
 
 class TestDocketParserAPI(Authenticated, TestCase):
@@ -421,3 +504,61 @@ class TestDocketParserAPI(Authenticated, TestCase):
                                        {"CP-51-CR-2587279-1518", "MC-51-CR-5899178-1791"}]
         assert docket_number_sets == expected_docket_number_sets
         assert len(jsr["petitions"]) == 4
+
+    def test_no_files_returns_400(self):
+        """An upload with no `docket_file` is rejected.
+
+        PR #84 manual test: "Empty upload" (the curl half -- the UI blocks this
+        before sending, so only the endpoint can be exercised this way).
+        """
+        res = self.authenticated_client.post(reverse("petition:parse-docket"), {})
+
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json(), {"detail": "No files were uploaded."})
+
+    def test_unreadable_pdf_returns_422_without_leaking_contents(self):
+        """A file that can't be parsed gets a 422 that names it and nothing else.
+
+        PR #84 manual test: "Unreadable PDF". Also the PII regression test
+        tracked in `test_errors.py`: the parser's exception text, which can
+        quote the uploaded document, must not reach the response. The parser
+        is patched to raise with `SECRET` in its message so the assertion
+        can't pass just because the real parser never echoes it.
+        """
+        bad_file = SimpleUploadedFile("not-a-pa-docket.pdf", b"deliberately not a PDF")
+
+        with mock.patch("petition.views.docket_parser.parse_pdf", side_effect=ValueError(SECRET)), \
+                self.assertLogs("django", level="ERROR"):
+            res = self.authenticated_client.post(
+                reverse("petition:parse-docket"), {"docket_file": bad_file}
+            )
+
+        self.assertEqual(res.status_code, 422)
+        detail = res.json()["detail"]
+        self.assertIn("not-a-pa-docket.pdf", detail)
+        self.assertNotIn(SECRET, res.content.decode())
+
+    def test_malformed_petitioner_json_returns_400_and_logs_position(self):
+        """Undecodable `petitioner` JSON is rejected, and the log has no payload.
+
+        The log carries the byte length and error position only; the blob is
+        the petitioner's PII.
+        """
+        # The petitioner JSON is decoded before any file is parsed, so the
+        # file's contents don't matter.
+        file = SimpleUploadedFile("x.pdf", b"x")
+
+        with self.assertLogs("django", level="WARNING") as logs:
+            res = self.authenticated_client.post(
+                reverse("petition:parse-docket"),
+                {"docket_file": file, "petitioner": f'{{"name": "{SECRET}"'},
+            )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(
+            res.json(),
+            {"detail": "The petitioner information sent with the upload wasn't valid."},
+        )
+        logged = "\n".join(logs.output)
+        self.assertIn("error at position", logged)
+        self.assertNotIn(SECRET, logged)
