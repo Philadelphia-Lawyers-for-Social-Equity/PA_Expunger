@@ -133,7 +133,7 @@ class TestPetitionAPI(Authenticated, TestCase):
 
         This is what a fresh dev environment hit before `seed_dev_data`: no
         profile, so `organization.address` was `{}` and `Organization.from_dict`
-        raised `KeyError("pk")`. See WORKLOG.md (2026-09-23).
+        raised `KeyError("pk")`.
         """
         data = self.petition_fields()
         del data["organization"]["address"]["pk"]
